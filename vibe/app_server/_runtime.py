@@ -1,3 +1,4 @@
+# not Bend: modified for the ACP client-only fork in Vibe's Python runtime.
 from __future__ import annotations
 
 import asyncio
@@ -1133,6 +1134,7 @@ if TYPE_CHECKING:
         RustInputModality,
         RustRuntimeBuiltinToolName,
         RustToolGroupDefinition,
+        RustToolSettings,
     )
     from mistralai_vibe_local_harness.vibe import (
         HelperCrashCount,
@@ -2443,11 +2445,33 @@ class HarnessProcess:
         todo_plan: bool,
     ) -> UnifiedSessionContext:
         capabilities = context_capabilities(runtime_type)
+        client_only = options.client_only
+        if client_only:
+            if (
+                entrypoint != "acp"
+                or runtime_type != "local"
+                or options.tools
+                or options.hooks
+                or options.system_prompt is not None
+            ):
+                raise ValueError("Client-only sessions require the local ACP runtime")
+            capabilities = replace(
+                capabilities,
+                plugins=False,
+                skills=False,
+                connectors=False,
+                subagents=False,
+                declared_tool_groups=False,
+                scheduled_prompts=False,
+                agent_compaction=False,
+            )
         from mistralai_vibe_local_harness.protocol import (
             DEFAULT_AGENT_OPERATIONS,
             RustAutomaticCompactionPolicy,
             RustBashSettings,
             RustContextSettings,
+            RustCustomGuidance,
+            RustDisabledCompactionPolicy,
             RustDisabledOutputLimitRecovery,
             RustDisabledRuntimeToolFeature,
             RustEnabledAgentTools,
@@ -2496,6 +2520,7 @@ class HarnessProcess:
 
         # Import the provider service after loading the bundled Harness package.
         from vibe.app_server._context_breakdown import ModelRequestLog
+        from vibe.app_server._mcp_naming import mcp_tool_config_name
         from vibe.app_server._mcp_paths import mcp_descriptor_cache_root
         from vibe.app_server._plugins import (
             plugin_agent_names,
@@ -2572,6 +2597,8 @@ class HarnessProcess:
         config_orchestrator = session_config.config_orchestrator
         harness_files = session_config.harness_files
         config = config_orchestrator.config
+        if client_only:
+            _check_client_only_config(options, config)
         sandbox = self._sandbox
         # The environment of the client that opens the session, copied into it:
         # its commands, hooks and MCP servers start from it, and its keys are
@@ -3084,7 +3111,19 @@ class HarnessProcess:
             mcp_catalog = await self.mcp_catalog.resolve_catalog(
                 config_orchestrator, principal_scope=principal_scope
             )
-            if config_orchestrator.config.enable_mcp:
+            if client_only:
+                (server,) = mcp_catalog.servers
+                mcp_catalog = replace(
+                    mcp_catalog,
+                    servers=(
+                        replace(
+                            server,
+                            direct_tools=frozenset(client_only.tools),
+                            tool_timeout_s=float(client_only.tool_timeout_sec),
+                        ),
+                    ),
+                )
+            elif config_orchestrator.config.enable_mcp:
                 mcp_catalog = merge_plugin_mcp_into_catalog(
                     mcp_catalog,
                     plugin_mcp,
@@ -3269,6 +3308,22 @@ class HarnessProcess:
             bypass_approval = _effective_bypass_tool_permissions(
                 config, options.auto_approve
             )
+            if client_only:
+                _check_client_only_config(options, config)
+                if (
+                    bypass_approval
+                    or agent_view.active_policy.name != ApprovalPolicyName.ASK
+                ):
+                    raise ValueError("Client-only sessions require ask mode")
+                if any(
+                    derived_tools.get_tool_config(
+                        mcp_tool_config_name(client_only.server, tool)
+                    ).permission
+                    != ToolPermission.ASK
+                    for tool in client_only.tools
+                ):
+                    raise ValueError("Direct tools must require one-shot approval")
+                available_tools.clear()
             if bypass_approval:
                 # A bypass skips every prompt, never a refusal: the tools the
                 # agent sets to `never` are off, as under the auto-approve policy.
@@ -3534,7 +3589,7 @@ class HarnessProcess:
                 smart_approve_in_app_server=smart_approve_in_app_server,
                 model_system_prompt=(
                     None
-                    if (options.system_prompt or profile_prompt)
+                    if (client_only or options.system_prompt or profile_prompt)
                     else _growthbook_model_system_prompt(config)
                 ),
                 # Plugin types last: a plugin keeps a name a workspace agent also claims.
@@ -3548,7 +3603,9 @@ class HarnessProcess:
                 ),
                 core_config=RustHarnessConfig(
                     task_id="runtime-template",
-                    system_instructions=_build_unified_system_instructions(
+                    system_instructions=""
+                    if client_only
+                    else _build_unified_system_instructions(
                         config,
                         harness_files,
                         cwd=workspace_slot.workspace.cwd,
@@ -3576,7 +3633,13 @@ class HarnessProcess:
                     ),
                     settings=RustHarnessSettings(
                         prompts=RustPromptSettings(
-                            guidance="none" if minimal_harness_prompt else "stock"
+                            guidance=RustCustomGuidance(
+                                intro=client_only.system_prompt, autonomy=""
+                            )
+                            if client_only
+                            else "none"
+                            if minimal_harness_prompt
+                            else "stock"
                         ),
                         turn=RustTurnSettings(
                             max_iterations=max_iterations,
@@ -3591,7 +3654,9 @@ class HarnessProcess:
                             ),
                         ),
                         context=RustContextSettings(
-                            compaction=RustAutomaticCompactionPolicy(),
+                            compaction=RustDisabledCompactionPolicy()
+                            if client_only
+                            else RustAutomaticCompactionPolicy(),
                             model_facts=rust_model_facts(model_facts.agent),
                             compaction_model_input_modalities=(
                                 _compaction_model_input_modalities(
@@ -3607,7 +3672,9 @@ class HarnessProcess:
                                 else None
                             ),
                         ),
-                        tools=RustToolSettings(
+                        tools=_client_only_tool_settings()
+                        if client_only
+                        else RustToolSettings(
                             # The local Runtime answers `self.wait` from committed
                             # Session input (steering, child results, process
                             # completions). It fails a wait that no subagent,
@@ -4007,7 +4074,9 @@ class HarnessProcess:
             mcp_authorization_provider=self.mcp_authentication,
             mcp_authentication=self.mcp_authentication,
             mcp_principal_scope=principal_scope,
-            mcp_catalog_service=self.mcp_catalog if capabilities.mcp else None,
+            mcp_catalog_service=self.mcp_catalog
+            if capabilities.mcp and not client_only
+            else None,
             mcp_cache_root=str(mcp_descriptor_cache_root(config)),
             mcp_discovery_flights=self.services.mcp_discovery.flights(),
             mcp_stdio_pool=self.services.mcp_stdio_pool.pool,
@@ -5244,6 +5313,51 @@ def _glob_patterns(value: Any) -> list[str]:
     if not isinstance(value, list):
         return []
     return non_blank_patterns(entry for entry in value if isinstance(entry, str))
+
+
+def _check_client_only_config(
+    options: SessionOptions, config: VibeConfigSchema
+) -> None:
+    request = options.client_only
+    if (
+        request is None
+        or len(options.mcp_servers) != 1
+        or options.mcp_servers[0].name != request.server
+        or not config.enable_mcp
+        or config.mcp_servers != [_project_session_mcp_server(options.mcp_servers[0])]
+    ):
+        raise ValueError("Client-only mode requires an isolated MCP configuration")
+    if config.session_logging.enabled or config.session_logging.generate_titles:
+        raise ValueError(
+            "Disable session logging and title generation for client-only mode"
+        )
+
+
+def _client_only_tool_settings() -> RustToolSettings:
+    from mistralai_vibe_local_harness.protocol import (
+        RustDisabledCommandEnvironment,
+        RustDisabledLargeOutputPolicy,
+        RustDisabledRuntimeToolFeature,
+        RustProgrammaticToolSettings,
+        RustToolSettings,
+    )
+
+    return RustToolSettings(
+        programmatic=RustProgrammaticToolSettings(
+            mode="disabled",
+            sleep="disabled",
+            max_effects=128,
+            max_operations=1024,
+            max_elapsed_ms=60_000,
+            max_sleep_ms=30_000,
+        ),
+        subagents=RustDisabledRuntimeToolFeature(),
+        background_processes=RustDisabledRuntimeToolFeature(),
+        file_system=RustDisabledRuntimeToolFeature(),
+        command_environment=RustDisabledCommandEnvironment(),
+        skills=RustDisabledRuntimeToolFeature(),
+        large_output=RustDisabledLargeOutputPolicy(),
+    )
 
 
 def _project_session_mcp_server(server: SessionMCPServer) -> MCPServer:

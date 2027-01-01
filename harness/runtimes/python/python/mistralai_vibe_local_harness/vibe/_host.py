@@ -1,3 +1,4 @@
+# not Bend: modified for the ACP client-only fork in Vibe's Python runtime.
 """Process lifetime and Harness Session registry ownership."""
 
 from __future__ import annotations
@@ -5445,11 +5446,14 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 session.session_id,
                 len(self._mcp_catalog.servers),
             )
+            direct = any(
+                server.direct_tools is not None for server in self._mcp_catalog.servers
+            )
             await session.reconfigure_mcp(
                 self._mcp_catalog,
-                force_remote_discovery=False,
+                force_remote_discovery=direct,
                 push_to_core=push_to_core,
-                cached_only=mcp_from_cache and self._mcp_open_from_cache,
+                cached_only=mcp_from_cache and self._mcp_open_from_cache and not direct,
             )
             logger.debug("MCP integrations initialized for %s", session.session_id)
         authority = self._connector_authority
@@ -8347,7 +8351,7 @@ def _integration_tool_groups(
                         description=tool.description,
                         input_schema=tool.input_schema,
                         output_schema=tool.output_schema,
-                        exposure="programmatic",
+                        exposure=group.exposure,
                     )
                     for tool in group.tools
                 ],

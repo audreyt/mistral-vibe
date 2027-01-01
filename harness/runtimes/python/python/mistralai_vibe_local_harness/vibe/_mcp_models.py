@@ -1,3 +1,4 @@
+# not Bend: modified for the ACP client-only fork in Vibe's Python runtime.
 """SDK-independent contracts for Unified Harness MCP execution."""
 
 from __future__ import annotations
@@ -109,6 +110,7 @@ class ResolvedMCPServerConfig:
     # server is then unavailable and never discovered, in this configuration
     # only.
     command_not_found: str | None = field(default=None, repr=False)
+    direct_tools: frozenset[str] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "env", MappingProxyType(dict(self.env)))
@@ -362,6 +364,7 @@ class MCPToolGroup:
     name: str
     description: str
     tools: tuple[MCPToolDescriptor, ...]
+    exposure: Literal["programmatic", "direct"] = "programmatic"
 
 
 # What an MCP App's request to its server must pass. The Runtime calls it

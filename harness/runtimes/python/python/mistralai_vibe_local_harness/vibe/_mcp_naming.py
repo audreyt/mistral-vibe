@@ -1,9 +1,11 @@
+# not Bend: modified for the ACP client-only fork in Vibe's Python runtime.
 """Deterministic Core identities for Runtime-owned MCP descriptors."""
 
 from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Iterable
+from dataclasses import replace
 import hashlib
 import json
 import re
@@ -65,7 +67,17 @@ def build_route_snapshot(
                 tool_filter=tool_filter,
             )
             tools.append(descriptor)
-            all_tools.append(descriptor)
+        if server.direct_tools is not None and (
+            sorted(tool.remote_name for tool in tools) != sorted(server.direct_tools)
+            or any(
+                not tool.enabled or tool.remote_name != tool.programmatic_name
+                for tool in tools
+            )
+        ):
+            # A refresh cannot widen a direct catalogue or silently rename a tool.
+            tools = [replace(tool, enabled=False) for tool in tools]
+        all_tools.extend(tools)
+        for descriptor in tools:
             if descriptor.enabled:
                 routes[group_name, descriptor.programmatic_name] = MCPToolRoute(
                     group_name=group_name,
@@ -81,6 +93,9 @@ def build_route_snapshot(
                     description=server.prompt
                     or f"Tools provided by MCP server {server.name}.",
                     tools=enabled_tools,
+                    exposure="direct"
+                    if server.direct_tools is not None
+                    else "programmatic",
                 )
             )
     route_revision = _route_revision(catalog_revision, groups, routes)
@@ -295,6 +310,7 @@ def _route_revision(
         "groups": [
             {
                 "name": group.name,
+                **({"exposure": "direct"} if group.exposure == "direct" else {}),
                 "tools": [
                     {
                         "name": tool.programmatic_name,

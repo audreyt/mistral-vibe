@@ -1,3 +1,4 @@
+# not Bend: modified for the ACP client-only fork in Vibe's Python runtime.
 """Translation between the Vibe app-server port and the Unified Harness."""
 
 from __future__ import annotations
@@ -35654,6 +35655,12 @@ def _harness_mcp_catalog(
             return None
         return stdio.search_path_for(server.env)
 
+    def direct_options(server: ResolvedMCPServerConfig) -> dict[str, Any]:
+        # External, older Harness builds can still serve ordinary sessions.
+        return (
+            {} if server.direct_tools is None else {"direct_tools": server.direct_tools}
+        )
+
     started = _as_session_starts(catalog, stdio, session_folder)
     return HarnessResolvedMCPCatalog(
         revision=catalog.revision,
@@ -35681,6 +35688,7 @@ def _harness_mcp_catalog(
                 or _mcp_server_excluded_by_tool_filter(server.name, tool_filter),
                 disabled_tools=server.disabled_tools,
                 project_root=server.project_root,
+                **direct_options(server),
             )
             for server in started.servers
         ),

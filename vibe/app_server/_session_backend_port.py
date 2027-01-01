@@ -1,3 +1,4 @@
+# not Bend: modified for the ACP client-only fork in Vibe's Python runtime.
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping
@@ -191,6 +192,7 @@ class ResolvedMCPServerConfig:
     # A server of a project plugin: plugin-owned for its credentials, but its
     # app's origin is its server's, like a config server's.
     project_plugin: bool = False
+    direct_tools: frozenset[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)

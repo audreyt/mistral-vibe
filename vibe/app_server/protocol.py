@@ -1,3 +1,4 @@
+# not Bend: modified for the ACP client-only fork in Vibe's Python app-server protocol.
 from __future__ import annotations
 
 import base64
@@ -499,6 +500,24 @@ type WorktreeInput = Annotated[
 ]
 
 
+type ClientOnlyName = Annotated[
+    StrictStr, StringConstraints(pattern=r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
+]
+
+
+class ClientOnlyOptions(ProtocolModel):
+    server: ClientOnlyName
+    tools: list[ClientOnlyName] = Field(min_length=1, max_length=64)
+    tool_timeout_sec: StrictInt = Field(ge=1, le=3600)
+    system_prompt: StrictStr = Field(repr=False)
+
+    @model_validator(mode="after")
+    def _require_unambiguous_contract(self) -> Self:
+        if not self.system_prompt.strip() or len(set(self.tools)) != len(self.tools):
+            raise ValueError("Expected nonblank instructions and distinct tool names")
+        return self
+
+
 class AgentConfig(ProtocolModel):
     """App-server configuration plus Vibe's runtime launch options."""
 
@@ -535,6 +554,9 @@ class AgentConfig(ProtocolModel):
     # Replaces Vibe's product prompt (or the active agent's own) only: Core's
     # guidance still comes first, and project context and AGENTS.md follow.
     system_prompt: str | None = None
+    client_only: ClientOnlyOptions | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("cwd", "workdir")
     @classmethod

@@ -1,3 +1,4 @@
+# not Bend: modified for the ACP client-only fork in Vibe's Python ACP bridge.
 from __future__ import annotations
 
 import asyncio
@@ -195,6 +196,7 @@ from vibe.app_server.models import (
     ApprovalDecision,
     ApprovalDecisionType,
     ImageAttachment,
+    MCPSourceStatus,
     MCPState,
     MentionStats,
     PathGrantScope,
@@ -221,6 +223,7 @@ from vibe.app_server.protocol import (
     CallbackResultError,
     ClientCapabilities as AppServerClientCapabilities,
     ClientInfo,
+    ClientOnlyOptions,
     ClientToolCapability,
     ProtocolErrorCode,
     ReviewBaselineParams,
@@ -845,6 +848,9 @@ class _VoiceForwarder(VoiceNotificationListener):
         self._emit(VOICE_NARRATION_ERROR_METHOD, params)
 
 
+_CLIENT_ONLY = "dev.freehand/client-only-v1"
+
+
 class VibeAcpAgent(UnsupportedAgentMethods):
     client: Client
 
@@ -868,6 +874,9 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         self.sessions: dict[str, AcpSession] = {}
         # Saved sessions this process is resuming, set once each is in `sessions`.
         self._resuming: dict[str, asyncio.Event] = {}
+        self._client_only = (environ_before_dotenv_load or {}).get(
+            "VIBE_ACP_CLIENT_ONLY"
+        ) == "1"
         self.client_capabilities: ClientCapabilities | None = None
         self.client_info: Implementation | None = None
         self._harness_host = LocalHarnessHost()
@@ -971,18 +980,21 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         return InitializeResponse(
             agent_capabilities=AgentCapabilities(
                 auth=AgentAuthCapabilities(logout=LogoutCapabilities()),
-                load_session=True,
+                load_session=not self._client_only,
                 mcp_capabilities=McpCapabilities(http=True, sse=False),
                 prompt_capabilities=PromptCapabilities(
                     audio=False, embedded_context=True, image=True
                 ),
                 session_capabilities=SessionCapabilities(
+                    field_meta={_CLIENT_ONLY: True}
+                    if self._client_only and self._client_meta_flag(_CLIENT_ONLY)
+                    else None,
                     close=SessionCloseCapabilities(),
-                    delete=SessionDeleteCapabilities(),
-                    list=SessionListCapabilities(),
-                    fork=SessionForkCapabilities(),
-                    resume=SessionResumeCapabilities(),
-                    title=SessionTitleCapabilities(),
+                    delete=None if self._client_only else SessionDeleteCapabilities(),
+                    list=None if self._client_only else SessionListCapabilities(),
+                    fork=None if self._client_only else SessionForkCapabilities(),
+                    resume=None if self._client_only else SessionResumeCapabilities(),
+                    title=None if self._client_only else SessionTitleCapabilities(),
                 ),
             ),
             protocol_version=PROTOCOL_VERSION,
@@ -1007,6 +1019,37 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         await self._auth.sign_out()
         return LogoutResponse()
 
+    def _client_only_options(
+        self,
+        metadata: Mapping[str, Any],
+        servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
+        | None,
+    ) -> ClientOnlyOptions | None:
+        if not self._client_only and _CLIENT_ONLY not in metadata:
+            return None
+        if not self._client_only or not self._client_meta_flag(_CLIENT_ONLY):
+            raise InvalidRequestError("Client-only mode was not negotiated")
+        try:
+            options = ClientOnlyOptions.model_validate(
+                metadata.get(_CLIENT_ONLY), by_alias=True, by_name=False
+            )
+        except ValidationError:
+            raise InvalidRequestError("Invalid client-only session options") from None
+        if (
+            not servers
+            or len(servers) != 1
+            or not isinstance(servers[0], (HttpMcpServer, McpServerStdio))
+            or servers[0].name != options.server
+        ):
+            raise InvalidRequestError("Expected one matching client MCP server")
+        return options
+
+    def _require_ordinary_session(self, metadata: Mapping[str, Any]) -> None:
+        if self._client_only or _CLIENT_ONLY in metadata:
+            raise InvalidRequestError(
+                "Client-only mode does not support stored sessions"
+            )
+
     @override
     @_reports_unexpected_errors("session/new")
     async def new_session(
@@ -1020,9 +1063,13 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         | None = None,
         **kwargs: Any,
     ) -> NewSessionResponse:
-        del system_prompt, config_options, kwargs
+        options = self._client_only_options(kwargs, mcp_servers)
+        if options and (
+            system_prompt is not None or config_options or additional_directories
+        ):
+            raise InvalidRequestError("Conflicting client-only session options")
         return await self._finish_despite_cancel_request(
-            self._new_session(cwd, additional_directories, mcp_servers)
+            self._new_session(cwd, additional_directories, mcp_servers, options)
         )
 
     async def _new_session(
@@ -1031,20 +1078,41 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         additional_directories: list[str] | None,
         mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
         | None,
+        client_only: ClientOnlyOptions | None = None,
     ) -> NewSessionResponse:
         async with self._created_session(
             Path(cwd),
             NewSessionIntent(),
             workspace_roots=additional_directories,
             mcp_servers=mcp_servers,
+            client_only=client_only,
         ) as session:
+            meta = await self._trust_meta(session, str(session.cwd))
+            if client_only:
+                state = await session.app_server.resources.mcp.read()
+                if len(state.sources) != 1 or state.discovery_errors:
+                    raise ConfigurationError("Expected one available client MCP server")
+                source = state.sources[0]
+                if (
+                    source.name != client_only.server
+                    or source.status
+                    not in {MCPSourceStatus.CONNECTED, MCPSourceStatus.ENABLED}
+                    or sorted(t.name for t in source.tools if t.enabled)
+                    != sorted(client_only.tools)
+                ):
+                    raise ConfigurationError(
+                        "Client MCP catalogue differs from the requested tools"
+                    )
+                meta[_CLIENT_ONLY] = client_only.model_dump(
+                    by_alias=True, exclude={"system_prompt"}
+                )
             modes, _ = self._mode_state(session)
             self._send_usage_update(session)
             return NewSessionResponse(
                 session_id=session.id,
                 modes=modes,
                 config_options=self._config_options(session),
-                field_meta=await self._trust_meta(session, str(session.cwd)),
+                field_meta=meta,
             )
 
     @override
@@ -1061,7 +1129,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         | None = None,
         **kwargs: Any,
     ) -> LoadSessionResponse | None:
-        del system_prompt, config_options, kwargs
+        self._require_ordinary_session(kwargs)
         return await self._finish_despite_cancel_request(
             self._load_session(cwd, session_id, mcp_servers, additional_directories)
         )
@@ -1151,6 +1219,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
         | None = None,
         require_matching_cwd: bool = False,
+        client_only: ClientOnlyOptions | None = None,
     ) -> AsyncIterator[AcpSession]:
         guarded_id: str | None = None
         resuming = asyncio.Event()
@@ -1170,6 +1239,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                 workspace_roots=workspace_roots,
                 mcp_servers=mcp_servers,
                 on_new_session_id=guard_session_id,
+                client_only=client_only,
                 require_matching_cwd=require_matching_cwd,
             )
             try:
@@ -1192,6 +1262,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
         | None,
         on_new_session_id: Callable[[str], None],
+        client_only: ClientOnlyOptions | None = None,
         require_matching_cwd: bool = False,
     ) -> AcpSession:
         if require_matching_cwd and isinstance(intent, ResumeSessionIntent):
@@ -1210,6 +1281,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                         cwd=str(cwd),
                         workspace_roots=workspace_roots or [],
                         disabled_tools=disabled_tools,
+                        client_only=client_only,
                         mcp_servers=_project_acp_mcp_servers(mcp_servers or [], cwd),
                     ),
                     session=intent,
@@ -1588,7 +1660,8 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             raise InvalidRequestError(
                 f"Invalid user display content metadata: {exc}"
             ) from exc
-        prompt = self._command_controller.dollar_skill_to_slash(session, prompt)
+        if not self._client_only:
+            prompt = self._command_controller.dollar_skill_to_slash(session, prompt)
         content = project_prompt(prompt)
         if prompt and not content.text and not content.images and not content.resources:
             raise InvalidRequestError("Prompt contains no content for the assistant.")
@@ -1596,8 +1669,12 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         # The Mistral VS Code extension shows its prompt as pending until echoed.
         echo_prompt = is_mistral_vscode_client(self.client_info)
         try:
-            command_result = await self._command_controller.execute(
-                session, content.text, message_id, echo=echo_prompt
+            command_result = (
+                None
+                if self._client_only
+                else await self._command_controller.execute(
+                    session, content.text, message_id, echo=echo_prompt
+                )
             )
         except AppServerResponseError as exc:
             raise InvalidRequestError(exc.error.message) from exc
@@ -1608,8 +1685,19 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                 start_turn = partial(session.app_server.retry, turn_id, instructions)
             case None:
                 self._record_skill_command(session, content.text)
-                turn_input = await self._prepare_turn_input(
-                    session, content, message_id=message_id, display=display
+                # The client owns slash commands and file mentions; forward text literally.
+                turn_input = (
+                    _TurnInput(
+                        text=content.text,
+                        client_message_id=message_id,
+                        images=content.images,
+                        resources=content.resources,
+                        user_display_content=display,
+                    )
+                    if self._client_only
+                    else await self._prepare_turn_input(
+                        session, content, message_id=message_id, display=display
+                    )
                 )
                 start_turn = partial(
                     session.app_server.act,
@@ -1865,6 +1953,12 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             base_dir=session.cwd,
         )
         options = build_permission_options(detail)
+        if self._client_only:
+            options = [
+                option
+                for option in options
+                if option.option_id in {ToolOption.ALLOW_ONCE, ToolOption.REJECT_ONCE}
+            ]
         request = asyncio.ensure_future(
             self.client.request_permission(
                 session_id=session.id, tool_call=tool_call, options=options
@@ -2023,6 +2117,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
     async def delete_session(
         self, session_id: str, **kwargs: Any
     ) -> DeleteSessionResponse:
+        self._require_ordinary_session(kwargs)
         del kwargs
         await self._finish_despite_cancel_request(self._delete_session(session_id))
         return DeleteSessionResponse()
@@ -2066,6 +2161,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         | None = None,
         **kwargs: Any,
     ) -> ListSessionsResponse:
+        self._require_ordinary_session(kwargs)
         del cursor, archived, kwargs
         saved = await (await self._host_resources()).list_sessions(cwd=cwd)
         return ListSessionsResponse(
@@ -2091,6 +2187,8 @@ class VibeAcpAgent(UnsupportedAgentMethods):
     ) -> SetSessionModeResponse | None:
         del kwargs
         session = self._get_session(session_id)
+        if self._client_only:
+            raise InvalidRequestError("Client-only sessions require ask mode")
         if not self._is_primary_mode(session, mode_id):
             return None
         await session.app_server.resources.agents.switch_policy(mode_id)
@@ -2103,6 +2201,10 @@ class VibeAcpAgent(UnsupportedAgentMethods):
     ) -> SetSessionConfigOptionResponse:
         del kwargs
         session = self._get_session(session_id)
+        if self._client_only and config_id not in {"model", "thinking"}:
+            raise InvalidRequestError(
+                "Client-only sessions only support model and thinking changes"
+            )
         try:
             match config_id, value:
                 case "mode", str(mode) if self._is_primary_mode(session, mode):
@@ -2145,6 +2247,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
     async def set_session_title(
         self, session_id: str, title: str, **kwargs: Any
     ) -> SetSessionTitleResponse:
+        self._require_ordinary_session(kwargs)
         del kwargs
         return SetSessionTitleResponse(
             title=await self._set_session_title(session_id, title)
@@ -2165,7 +2268,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         | None = None,
         **kwargs: Any,
     ) -> ForkSessionResponse:
-        del system_prompt, config_options
+        self._require_ordinary_session(kwargs)
         if cursor_id is not None:
             raise InvalidRequestError("Unknown fork cursor.")
         return await self._finish_despite_cancel_request(
@@ -2234,7 +2337,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         | None = None,
         **kwargs: Any,
     ) -> ResumeSessionResponse:
-        del system_prompt, config_options, kwargs
+        self._require_ordinary_session(kwargs)
         return await self._finish_despite_cancel_request(
             self._resume_session(session_id, cwd, additional_directories, mcp_servers)
         )
@@ -2264,6 +2367,12 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             return await self._handle_ext_method(method, params)
 
     async def _handle_ext_method(self, method: str, params: dict) -> dict:  # noqa: PLR0912
+        if self._client_only and method not in {
+            "trust/status",
+            "trust/decision",
+            "auth/status",
+        }:
+            raise NotImplementedMethodError(method)
         match method:
             case "auth/status":
                 report = await self._auth.status_report()
@@ -2841,7 +2950,9 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         self, session: AcpSession
     ) -> tuple[SessionModeState, SessionConfigOptionSelect]:
         agents = session.app_server.resources.agents
-        return build_mode_state(agents.policies, agents.active_policy)
+        return build_mode_state(
+            [] if self._client_only else agents.policies, agents.active_policy
+        )
 
     def _is_primary_mode(self, session: AcpSession, mode_id: str) -> bool:
         modes, _ = self._mode_state(session)
@@ -2882,7 +2993,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
     ) -> list[SessionConfigOptionSelect | SessionConfigOptionBoolean]:
         _, mode = self._mode_state(session)
         config = session.app_server.resources.config.current
-        agent = self._agent_option(session)
+        agent = None if self._client_only else self._agent_option(session)
         return [
             mode,
             *([agent] if agent is not None else []),
@@ -2936,6 +3047,8 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         session.spawn(send())
 
     async def _send_initial_commands(self, session: AcpSession) -> None:
+        if self._client_only:
+            return
         await asyncio.sleep(INITIAL_AVAILABLE_COMMANDS_DELAY_SECONDS)
         await self._command_controller.send_commands(session)
 
