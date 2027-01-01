@@ -111,6 +111,7 @@ from vibe.app_server._launch_context import (
 )
 from vibe.app_server._legacy_import import LegacySessionStore
 from vibe.app_server._local_client_hooks import merge_client_hooks
+from vibe.app_server._mcp_naming import mcp_tool_config_name
 from vibe.app_server._pr_attach import pull_request_list_tools_offered
 from vibe.app_server._pr_auto_fix import pull_request_tools_offered
 from vibe.app_server._projection import (
@@ -2520,7 +2521,6 @@ class HarnessProcess:
 
         # Import the provider service after loading the bundled Harness package.
         from vibe.app_server._context_breakdown import ModelRequestLog
-        from vibe.app_server._mcp_naming import mcp_tool_config_name
         from vibe.app_server._mcp_paths import mcp_descriptor_cache_root
         from vibe.app_server._plugins import (
             plugin_agent_names,
